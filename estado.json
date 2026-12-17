@@ -1,0 +1,47 @@
+{
+  "inicio": "2026-12-16",
+  "ultima_fecha": "2026-12-16",
+  "mes_momentum": null,
+  "carteras": {
+    "tendencia_x2": {
+      "efectivo": 10000.0,
+      "posiciones": {}
+    },
+    "momentum": {
+      "efectivo": 10000.0,
+      "posiciones": {}
+    },
+    "tendencia": {
+      "efectivo": 10000.0,
+      "posiciones": {}
+    },
+    "spy": {
+      "efectivo": 0.0,
+      "posiciones": {
+        "SPY": 14.350355023557475
+      }
+    }
+  },
+  "historial": [
+    {
+      "fecha": "2026-12-16",
+      "valores": {
+        "tendencia_x2": 10000.0,
+        "momentum": 10000.0,
+        "tendencia": 10000.0,
+        "spy": 9990.0
+      }
+    }
+  ],
+  "operaciones": [
+    {
+      "fecha": "2026-12-16",
+      "cartera": "spy",
+      "tipo": "COMPRA",
+      "ticker": "SPY",
+      "acciones": 14.3504,
+      "precio": 696.15,
+      "importe": 9990.0
+    }
+  ]
+}
