@@ -38,11 +38,23 @@ ACCIONES = [
 ]
 
 CARTERAS = {
-    "tendencia_x2": "Tendencia x2 (principal)",
-    "momentum": "Momentum acciones",
-    "tendencia": "Tendencia con margen",
-    "spy": "Referencia: SPY sin tocar",
+    "tendencia_x2": "Agresivo (Tendencia x2)",
+    "momentum": "Cazador (Momentum acciones)",
+    "tendencia": "Prudente (Tendencia con margen)",
+    "spy": "Perezoso (SPY sin tocar)",
 }
+
+# Apodos para darles órdenes por Telegram, p. ej. "/pausar agresivo"
+APODOS = {"agresivo": "tendencia_x2", "cazador": "momentum", "prudente": "tendencia", "perezoso": "spy"}
+NOMBRE_APODO = {v: k.capitalize() for k, v in APODOS.items()}
+
+AYUDA = """Órdenes que entiendo (las aplico en mi próxima ejecución):
+/pausar <bot> → deja de comprar y vender, conserva lo que tiene
+/reanudar <bot> → vuelve a seguir sus reglas
+/vender <bot> → lo vende todo y se queda pausado
+/estado → te mando el resumen
+/ayuda → esta lista
+<bot> puede ser: agresivo, cazador, prudente, perezoso o todos"""
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +98,26 @@ def elegidas_momentum(cierre):
     subida = acc.iloc[-1] / acc.iloc[-127] - 1                  # últimos ~6 meses
     encima_media = acc.iloc[-1] > acc.rolling(200).mean().iloc[-1]
     return list(subida[encima_media].dropna().nlargest(TOP_MOMENTUM).index)
+
+
+def foto_mercado(cierre, cart):
+    """Datos para la oficina visual: el SPY con su media de 200 días, umbrales y ranking."""
+    spy = cierre["SPY"].dropna()
+    sma = spy.rolling(200).mean()
+    ult, med = spy.iloc[-250:], sma.iloc[-250:]
+    tenidas = {t for c in cart.values() for t in c["posiciones"]}
+    acc = cierre[[t for t in ACCIONES if t in cierre]]
+    subida = (acc.iloc[-1] / acc.iloc[-127] - 1).dropna().sort_values(ascending=False)
+    return {
+        "fechas": [d.date().isoformat() for d in ult.index],
+        "spy": [round(float(x), 2) for x in ult],
+        "sma200": [None if np.isnan(x) else round(float(x), 2) for x in med],
+        "dentro": tendencia_alcista(spy),
+        "entrada": round(float(sma.iloc[-1] * (1 + MARGEN)), 2),
+        "salida": round(float(sma.iloc[-1] * (1 - MARGEN)), 2),
+        "precios": {t: round(float(cierre[t].iloc[-1]), 2) for t in tenidas | {"SPY", "SSO"} if t in cierre},
+        "ranking_momentum": [[t, round(float(v), 4)] for t, v in subida.head(10).items()],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -167,12 +199,81 @@ def guardar_estado(estado):
 # ---------------------------------------------------------------------------
 # AVISOS
 # ---------------------------------------------------------------------------
-def telegram(texto, imagen=None):
-    print(texto)
+def credenciales_telegram():
     token = (os.getenv("TELEGRAM_TOKEN") or "").strip().strip('"').strip("'")
     chat = (os.getenv("TELEGRAM_CHAT_ID") or "").strip().strip('"').strip("'")
     if token.lower().startswith("bot") and ":" in token[3:]:
         token = token[3:]
+    return token, chat
+
+
+def leer_ordenes(estado):
+    """Lee los mensajes nuevos que le has escrito al bot. Solo obedece a TU chat."""
+    token, chat = credenciales_telegram()
+    if not token or not chat:
+        return []
+    import requests
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
+                         params={"offset": estado.get("telegram_offset", 0) + 1}, timeout=30).json()
+    except Exception as e:
+        print("No pude leer órdenes de Telegram:", e)
+        return []
+    ordenes = []
+    for u in r.get("result", []):
+        estado["telegram_offset"] = max(estado.get("telegram_offset", 0), u["update_id"])
+        msg = u.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != chat:
+            continue
+        texto = (msg.get("text") or "").strip()
+        if texto.startswith("/"):
+            ordenes.append(texto)
+    return ordenes
+
+
+def aplicar_ordenes(estado, ordenes, precios, fecha, registro):
+    pausados = set(estado.get("pausados", []))
+    respuestas = []
+    for texto in ordenes:
+        partes = texto.lower().lstrip("/").split()
+        cmd = partes[0].split("@")[0] if partes else ""
+        quien = partes[1] if len(partes) > 1 else ""
+        if cmd in ("ayuda", "help", "start"):
+            respuestas.append(AYUDA)
+            continue
+        if cmd == "estado":
+            respuestas.append("📊 Aquí tienes el resumen.")
+            continue
+        if cmd not in ("pausar", "reanudar", "vender"):
+            respuestas.append(f"❓ No entiendo «{texto}». Escribe /ayuda.")
+            continue
+        if quien in ("todos", "todo"):
+            claves = list(APODOS.values())
+        elif quien in APODOS:
+            claves = [APODOS[quien]]
+        else:
+            respuestas.append("❓ ¿A qué bot? Usa agresivo, cazador, prudente, perezoso o todos.")
+            continue
+        for k in claves:
+            nombre = NOMBRE_APODO[k]
+            if cmd == "pausar":
+                pausados.add(k)
+                respuestas.append(f"⏸️ {nombre} pausado: no comprará ni venderá hasta /reanudar {nombre.lower()}.")
+            elif cmd == "reanudar":
+                pausados.discard(k)
+                respuestas.append(f"▶️ {nombre} vuelve a seguir sus reglas.")
+            else:
+                if estado["carteras"][k]["posiciones"]:
+                    ajustar(k, estado["carteras"][k], {}, precios, fecha, registro)
+                pausados.add(k)
+                respuestas.append(f"🛑 {nombre} lo ha vendido todo y queda pausado.")
+    estado["pausados"] = sorted(pausados)
+    return respuestas
+
+
+def telegram(texto, imagen=None):
+    print(texto)
+    token, chat = credenciales_telegram()
     if not token or not chat:
         print("(Telegram no configurado: el mensaje solo se muestra aquí)")
         return
@@ -269,7 +370,7 @@ def dibujar(estado):
     for k, nombre in CARTERAS.items():
         ax.plot(h[k], "--" if k == "spy" else "-", label=nombre, lw=1.8)
     ax.axhline(CAPITAL, color="grey", lw=0.8)
-    ax.set_title("Bot de práctica: carteras virtuales en vivo")
+    ax.set_title("Mis bots: carteras virtuales en vivo")
     ax.set_ylabel("Valor ($)")
     ax.legend(); ax.grid(alpha=.3)
     fig.autofmt_xdate(); plt.tight_layout()
@@ -282,7 +383,7 @@ def num(x, dec=0):
     return f"{x:,.{dec}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def resumen(estado, hoy, mercado_bien, fecha, prueba=False):
+def resumen(estado, hoy, mercado_bien, fecha, prueba=False, respuestas=()):
     """Prepara el mensaje de Telegram (y la gráfica si toca)."""
     cart = estado["carteras"]
     valores = estado["historial"][-1]["valores"]
@@ -290,6 +391,8 @@ def resumen(estado, hoy, mercado_bien, fecha, prueba=False):
     if mercado_bien is not None:
         lineas.append(f"Mercado: {'🟢 tendencia alcista' if mercado_bien else '🔴 tendencia bajista (fuera)'}")
     lineas.append("")
+    if respuestas:
+        lineas += ["📨 Tus órdenes:"] + list(respuestas) + [""]
     if hoy:
         lineas.append("Operaciones de hoy:")
         for o in hoy:
@@ -302,8 +405,10 @@ def resumen(estado, hoy, mercado_bien, fecha, prueba=False):
     for i, (k, v) in enumerate(sorted(valores.items(), key=lambda x: -x[1]), 1):
         pct = f"{v / CAPITAL - 1:+.1%}".replace(".", ",")
         lineas.append(f"{i}. {CARTERAS[k]}: {num(v)} $ ({pct})")
+    if estado.get("pausados"):
+        lineas += ["", "⏸️ Pausados: " + ", ".join(NOMBRE_APODO[k] for k in estado["pausados"])]
     if cart["momentum"]["posiciones"]:
-        lineas += ["", "Acciones en Momentum: " + ", ".join(sorted(cart["momentum"]["posiciones"]))]
+        lineas += ["", "Acciones del Cazador: " + ", ".join(sorted(cart["momentum"]["posiciones"]))]
     es_viernes = dt.date.fromisoformat(fecha).weekday() == 4
     imagen = "grafica.png" if (es_viernes or hoy or prueba) and os.path.exists("grafica.png") else None
     return "\n".join(lineas).replace("\n\n\n", "\n\n"), imagen
@@ -320,6 +425,8 @@ def main():
     estado = cargar_estado()
     cierre = descargar_precios()
     fecha = cierre.index[-1].date().isoformat()
+    precios = cierre.iloc[-1]
+    ordenes = leer_ordenes(estado)
 
     # Arreglo: si el último día se guardó con la bolsa aún abierta y no operó, se rehace
     ult = estado["historial"][-1] if estado["historial"] else None
@@ -334,22 +441,40 @@ def main():
         estado["ultima_fecha"] = estado["historial"][-1]["fecha"] if estado["historial"] else None
 
     if estado["ultima_fecha"] == fecha:
-        print(f"Ya procesado {fecha} (festivo o ejecución repetida). No opero.")
-        if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and estado["historial"]:
+        print(f"Ya procesado {fecha} (festivo o ejecución repetida). Las reglas no operan.")
+        if ordenes:                                          # órdenes tuyas: se aplican ya
+            hoy = []
+            respuestas = aplicar_ordenes(estado, ordenes, precios, fecha, hoy)
+            if estado["historial"]:
+                estado["historial"][-1]["valores"] = {k: round(valor(estado["carteras"][k], precios), 2)
+                                                      for k in CARTERAS}
+            estado["operaciones"].extend(hoy)
+            estado["mercado"] = foto_mercado(cierre, estado["carteras"])
+            guardar_estado(estado)
+            dibujar(estado)
+            texto, imagen = resumen(estado, hoy, None, fecha, respuestas=respuestas)
+            telegram(texto + "\n".join(sincronizar_broker(estado["carteras"], precios, forzar=True)), imagen)
+        elif os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and estado["historial"]:
+            estado["mercado"] = foto_mercado(cierre, estado["carteras"])
+            guardar_estado(estado)
             texto, imagen = resumen(estado, [], None, fecha, prueba=True)
-            lineas_broker = sincronizar_broker(estado["carteras"], cierre.iloc[-1])
-            telegram(texto + "\n".join(lineas_broker), imagen)
+            telegram(texto + "\n".join(sincronizar_broker(estado["carteras"], precios)), imagen)
+        else:
+            guardar_estado(estado)
         return
 
-    precios = cierre.iloc[-1]
     cart = estado["carteras"]
     hoy = []
+    respuestas = aplicar_ordenes(estado, ordenes, precios, fecha, hoy) if ordenes else []
+    pausados = set(estado.get("pausados", []))
 
     # --- Reglas del día -----------------------------------------------------
     mercado_bien = tendencia_alcista(cierre["SPY"])
 
     # Tendencia x2 y tendencia normal
     for clave, ticker in [("tendencia_x2", "SSO"), ("tendencia", "SPY")]:
+        if clave in pausados:
+            continue
         invertida = bool(cart[clave]["posiciones"])
         if mercado_bien and not invertida:
             ajustar(clave, cart[clave], {ticker: 1.0}, precios, fecha, hoy)
@@ -359,7 +484,9 @@ def main():
     # Momentum: rota a primeros de mes, o al volver a entrar; sale si el mercado va mal
     mes = fecha[:7]
     m = cart["momentum"]
-    if not mercado_bien and m["posiciones"]:
+    if "momentum" in pausados:
+        pass
+    elif not mercado_bien and m["posiciones"]:
         ajustar("momentum", m, {}, precios, fecha, hoy)
     elif mercado_bien and (estado["mes_momentum"] != mes or not m["posiciones"]):
         rotar_momentum(m, elegidas_momentum(cierre), precios, fecha, hoy)
@@ -375,10 +502,11 @@ def main():
     estado["historial"].append({"fecha": fecha, "valores": valores, "completo": True})
     estado["operaciones"].extend(hoy)
     estado["ultima_fecha"] = fecha
+    estado["mercado"] = foto_mercado(cierre, cart)
     guardar_estado(estado)
     grafica = dibujar(estado)
 
-    texto, imagen = resumen(estado, hoy, mercado_bien, fecha)
+    texto, imagen = resumen(estado, hoy, mercado_bien, fecha, respuestas=respuestas)
     opero = any(o["cartera"] in ESTRATEGIAS_BROKER for o in hoy)
     lineas_broker = sincronizar_broker(cart, precios, forzar=opero)
     telegram(texto + "\n".join(lineas_broker), imagen)
