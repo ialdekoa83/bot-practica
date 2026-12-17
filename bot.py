@@ -56,6 +56,11 @@ def descargar_precios():
     cierre = df["Close"].ffill()
     if cierre.empty or "SPY" not in cierre:
         raise SystemExit("No se pudieron descargar los precios.")
+    # Si Wall Street todavía no ha cerrado hoy, quitamos la vela de hoy (está a medias)
+    from zoneinfo import ZoneInfo
+    ahora_ny = dt.datetime.now(ZoneInfo("America/New_York"))
+    if cierre.index[-1].date() == ahora_ny.date() and ahora_ny.time() < dt.time(16, 30):
+        cierre = cierre.iloc[:-1]
     return cierre
 
 
@@ -164,7 +169,10 @@ def guardar_estado(estado):
 # ---------------------------------------------------------------------------
 def telegram(texto, imagen=None):
     print(texto)
-    token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    token = (os.getenv("TELEGRAM_TOKEN") or "").strip().strip('"').strip("'")
+    chat = (os.getenv("TELEGRAM_CHAT_ID") or "").strip().strip('"').strip("'")
+    if token.lower().startswith("bot") and ":" in token[3:]:
+        token = token[3:]
     if not token or not chat:
         print("(Telegram no configurado: el mensaje solo se muestra aquí)")
         return
@@ -190,8 +198,8 @@ ESTRATEGIAS_BROKER = {"tendencia_x2": 0.5, "momentum": 0.5}
 
 def alpaca(metodo, ruta, **kw):
     import requests
-    cabeceras = {"APCA-API-KEY-ID": os.getenv("ALPACA_KEY", ""),
-                 "APCA-API-SECRET-KEY": os.getenv("ALPACA_SECRET", "")}
+    cabeceras = {"APCA-API-KEY-ID": os.getenv("ALPACA_KEY", "").strip(),
+                 "APCA-API-SECRET-KEY": os.getenv("ALPACA_SECRET", "").strip()}
     r = requests.request(metodo, ALPACA_URL + ruta, headers=cabeceras, timeout=30, **kw)
     if not r.ok:
         raise RuntimeError(f"{metodo} {ruta}: {r.status_code} {r.text[:200]}")
@@ -304,10 +312,26 @@ def resumen(estado, hoy, mercado_bien, fecha, prueba=False):
 # ---------------------------------------------------------------------------
 # PROGRAMA PRINCIPAL
 # ---------------------------------------------------------------------------
+def fecha_anterior_completa(cierre):
+    return cierre.index[-1].date().isoformat()
+
+
 def main():
     estado = cargar_estado()
     cierre = descargar_precios()
     fecha = cierre.index[-1].date().isoformat()
+
+    # Arreglo: si el último día se guardó con la bolsa aún abierta y no operó, se rehace
+    ult = estado["historial"][-1] if estado["historial"] else None
+    if (ult and ult["fecha"] == estado["ultima_fecha"] and not ult.get("completo")
+            and ult["fecha"] > fecha_anterior_completa(cierre)
+            and not any(o["fecha"] == ult["fecha"] for o in estado["operaciones"])):
+        estado["historial"].pop()
+        estado["ultima_fecha"] = estado["historial"][-1]["fecha"] if estado["historial"] else None
+    elif (ult and ult["fecha"] == fecha and not ult.get("completo")
+            and not any(o["fecha"] == fecha for o in estado["operaciones"])):
+        estado["historial"].pop()
+        estado["ultima_fecha"] = estado["historial"][-1]["fecha"] if estado["historial"] else None
 
     if estado["ultima_fecha"] == fecha:
         print(f"Ya procesado {fecha} (festivo o ejecución repetida). No opero.")
@@ -348,7 +372,7 @@ def main():
 
     # --- Guardar ------------------------------------------------------------
     valores = {k: round(valor(cart[k], precios), 2) for k in CARTERAS}
-    estado["historial"].append({"fecha": fecha, "valores": valores})
+    estado["historial"].append({"fecha": fecha, "valores": valores, "completo": True})
     estado["operaciones"].extend(hoy)
     estado["ultima_fecha"] = fecha
     guardar_estado(estado)
