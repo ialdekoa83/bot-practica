@@ -1,6 +1,6 @@
 {
   "inicio": "2026-12-16",
-  "ultima_fecha": "2026-12-16",
+  "ultima_fecha": "2026-12-17",
   "mes_momentum": null,
   "carteras": {
     "tendencia_x2": {
@@ -30,6 +30,15 @@
         "momentum": 10000.0,
         "tendencia": 10000.0,
         "spy": 9990.0
+      }
+    },
+    {
+      "fecha": "2026-12-17",
+      "valores": {
+        "tendencia_x2": 10000.0,
+        "momentum": 10000.0,
+        "tendencia": 10000.0,
+        "spy": 10262.66
       }
     }
   ],
