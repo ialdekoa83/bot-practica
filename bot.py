@@ -178,6 +178,76 @@ def telegram(texto, imagen=None):
             requests.post(f"{url}/sendPhoto", data={"chat_id": chat}, files={"photo": f}, timeout=60)
 
 
+# ---------------------------------------------------------------------------
+# BRÓKER DEMO (Alpaca, cuenta de práctica)
+# La cuenta copia dos estrategias, con la mitad del dinero cada una:
+# Tendencia x2 y Momentum. Las órdenes se mandan tras el cierre y Alpaca
+# las ejecuta en la apertura del siguiente día de bolsa.
+# ---------------------------------------------------------------------------
+ALPACA_URL = "https://paper-api.alpaca.markets/v2"
+ESTRATEGIAS_BROKER = {"tendencia_x2": 0.5, "momentum": 0.5}
+
+
+def alpaca(metodo, ruta, **kw):
+    import requests
+    cabeceras = {"APCA-API-KEY-ID": os.getenv("ALPACA_KEY", ""),
+                 "APCA-API-SECRET-KEY": os.getenv("ALPACA_SECRET", "")}
+    r = requests.request(metodo, ALPACA_URL + ruta, headers=cabeceras, timeout=30, **kw)
+    if not r.ok:
+        raise RuntimeError(f"{metodo} {ruta}: {r.status_code} {r.text[:200]}")
+    return r.json() if r.text else {}
+
+
+def sincronizar_broker(cart, precios, forzar=False):
+    """Ajusta la cuenta demo para que tenga las mismas posiciones (en proporción)
+    que las carteras virtuales elegidas. Devuelve líneas para el mensaje."""
+    if not os.getenv("ALPACA_KEY") or not os.getenv("ALPACA_SECRET"):
+        return []
+    try:
+        alpaca("DELETE", "/orders")                              # cancela órdenes viejas sin ejecutar
+        cuenta = alpaca("GET", "/account")
+        total = float(cuenta["equity"])
+        actuales = {p["symbol"]: float(p["market_value"]) for p in alpaca("GET", "/positions")}
+
+        objetivo = {}
+        for clave, parte in ESTRATEGIAS_BROKER.items():
+            c = cart[clave]
+            v = valor(c, precios)
+            for t, n in c["posiciones"].items():
+                objetivo[t] = objetivo.get(t, 0) + n * precios[t] / v * parte * total
+
+        enviadas = []
+        mismas = set(actuales) == {t for t, v in objetivo.items() if v > 0}
+        if mismas and not forzar:                                # nada ha cambiado: no tocar
+            return ["", f"🏦 Bróker demo (Alpaca): {num(total)} $", "Sin órdenes nuevas."]
+        minimo = max(50.0, 0.02 * total / len(ESTRATEGIAS_BROKER) / TOP_MOMENTUM)
+        tickers = set(actuales) | set(objetivo)
+        for t in sorted(tickers, key=lambda t: objetivo.get(t, 0) - actuales.get(t, 0)):   # ventas primero
+            dif = objetivo.get(t, 0) - actuales.get(t, 0)
+            if abs(dif) < minimo:
+                continue
+            if objetivo.get(t, 0) == 0:
+                alpaca("DELETE", f"/positions/{t}")
+                enviadas.append(f"🔴 VENDER todo {t}")
+            elif dif < 0:
+                qty = round(-dif / float(precios[t]), 4)
+                alpaca("POST", "/orders", json={"symbol": t, "qty": str(qty), "side": "sell",
+                                                "type": "market", "time_in_force": "day"})
+                enviadas.append(f"🔴 VENDER {num(qty, 2)} {t}")
+            else:
+                alpaca("POST", "/orders", json={"symbol": t, "notional": f"{dif:.2f}", "side": "buy",
+                                                "type": "market", "time_in_force": "day"})
+                enviadas.append(f"🟢 COMPRAR {num(dif)} $ de {t}")
+
+        lineas = ["", f"🏦 Bróker demo (Alpaca): {num(total)} $"]
+        lineas += ["Órdenes enviadas (se ejecutan en la próxima apertura):"] + enviadas if enviadas \
+            else ["Sin órdenes nuevas."]
+        return lineas
+    except Exception as e:
+        print("Error con Alpaca:", e)
+        return ["", f"⚠️ Error con el bróker demo: {str(e)[:150]}"]
+
+
 def dibujar(estado):
     if len(estado["historial"]) < 2:
         return None
@@ -204,6 +274,33 @@ def num(x, dec=0):
     return f"{x:,.{dec}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+def resumen(estado, hoy, mercado_bien, fecha, prueba=False):
+    """Prepara el mensaje de Telegram (y la gráfica si toca)."""
+    cart = estado["carteras"]
+    valores = estado["historial"][-1]["valores"]
+    lineas = [f"🤖 Bot de práctica — {fecha}" + (" (mensaje de prueba)" if prueba else "")]
+    if mercado_bien is not None:
+        lineas.append(f"Mercado: {'🟢 tendencia alcista' if mercado_bien else '🔴 tendencia bajista (fuera)'}")
+    lineas.append("")
+    if hoy:
+        lineas.append("Operaciones de hoy:")
+        for o in hoy:
+            icono = "🟢" if o["tipo"] == "COMPRA" else "🔴"
+            lineas.append(f"{icono} {CARTERAS[o['cartera']]}: {o['tipo']} {num(o['acciones'], 2)} "
+                          f"{o['ticker']} a {num(o['precio'], 2)} $ ({num(o['importe'])} $)")
+    elif not prueba:
+        lineas.append("Hoy no hay operaciones.")
+    lineas += ["", f"Carteras (empezaron con {num(CAPITAL)} $ el {estado['inicio']}):"]
+    for i, (k, v) in enumerate(sorted(valores.items(), key=lambda x: -x[1]), 1):
+        pct = f"{v / CAPITAL - 1:+.1%}".replace(".", ",")
+        lineas.append(f"{i}. {CARTERAS[k]}: {num(v)} $ ({pct})")
+    if cart["momentum"]["posiciones"]:
+        lineas += ["", "Acciones en Momentum: " + ", ".join(sorted(cart["momentum"]["posiciones"]))]
+    es_viernes = dt.date.fromisoformat(fecha).weekday() == 4
+    imagen = "grafica.png" if (es_viernes or hoy or prueba) and os.path.exists("grafica.png") else None
+    return "\n".join(lineas).replace("\n\n\n", "\n\n"), imagen
+
+
 # ---------------------------------------------------------------------------
 # PROGRAMA PRINCIPAL
 # ---------------------------------------------------------------------------
@@ -213,7 +310,11 @@ def main():
     fecha = cierre.index[-1].date().isoformat()
 
     if estado["ultima_fecha"] == fecha:
-        print(f"Ya procesado {fecha} (festivo o ejecución repetida). No hago nada.")
+        print(f"Ya procesado {fecha} (festivo o ejecución repetida). No opero.")
+        if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and estado["historial"]:
+            texto, imagen = resumen(estado, [], None, fecha, prueba=True)
+            lineas_broker = sincronizar_broker(estado["carteras"], cierre.iloc[-1])
+            telegram(texto + "\n".join(lineas_broker), imagen)
         return
 
     precios = cierre.iloc[-1]
@@ -253,27 +354,10 @@ def main():
     guardar_estado(estado)
     grafica = dibujar(estado)
 
-    # --- Mensaje ------------------------------------------------------------
-    lineas = [f"🤖 Bot de práctica — {fecha}",
-              f"Mercado: {'🟢 tendencia alcista' if mercado_bien else '🔴 tendencia bajista (fuera)'}", ""]
-    if hoy:
-        lineas.append("Operaciones de hoy:")
-        for o in hoy:
-            icono = "🟢" if o["tipo"] == "COMPRA" else "🔴"
-            lineas.append(f"{icono} {CARTERAS[o['cartera']]}: {o['tipo']} {num(o['acciones'], 2)} "
-                          f"{o['ticker']} a {num(o['precio'], 2)} $ ({num(o['importe'])} $)")
-    else:
-        lineas.append("Hoy no hay operaciones.")
-    lineas += ["", f"Carteras (empezaron con {num(CAPITAL)} $ el {estado['inicio']}):"]
-    for i, (k, v) in enumerate(sorted(valores.items(), key=lambda x: -x[1]), 1):
-        cambio = v / CAPITAL - 1
-        pct = f"{cambio:+.1%}".replace(".", ",")
-        lineas.append(f"{i}. {CARTERAS[k]}: {num(v)} $ ({pct})")
-    if m["posiciones"]:
-        lineas += ["", "Acciones en Momentum: " + ", ".join(sorted(m["posiciones"]))]
-
-    es_viernes = dt.date.fromisoformat(fecha).weekday() == 4
-    telegram("\n".join(lineas), grafica if (es_viernes or hoy) else None)
+    texto, imagen = resumen(estado, hoy, mercado_bien, fecha)
+    opero = any(o["cartera"] in ESTRATEGIAS_BROKER for o in hoy)
+    lineas_broker = sincronizar_broker(cart, precios, forzar=opero)
+    telegram(texto + "\n".join(lineas_broker), imagen)
 
 
 if __name__ == "__main__":
