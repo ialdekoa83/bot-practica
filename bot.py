@@ -1,0 +1,280 @@
+"""
+BOT DE PRÁCTICA — opera solo cada día con DINERO FICTICIO y precios REALES
+===========================================================================
+Cada día de bolsa, después del cierre de Wall Street:
+  1. Descarga los precios reales del día.
+  2. Aplica las reglas de cada estrategia.
+  3. Compra o vende en sus carteras virtuales (10.000 $ cada una al empezar).
+  4. Guarda todo en estado.json y actualiza grafica.png.
+  5. Te manda un resumen a Telegram.
+
+Estrategias (las ganadoras de nuestras pruebas):
+  - Tendencia x2 (principal): SSO (S&P 500 x2) mientras el SPY esté por
+    encima de su media de 200 días (+2 % de margen); si cae por debajo
+    (-2 %), lo vende todo.
+  - Tendencia con margen: lo mismo con el SPY normal.
+  - Momentum acciones: cada mes, las 5 acciones que más han subido en
+    6 meses. Fuera del mercado si el SPY está por debajo de su media.
+  - Referencia: comprar el SPY el primer día y no tocarlo.
+"""
+
+import datetime as dt
+import json
+import os
+
+import numpy as np
+import pandas as pd
+
+ARCHIVO_ESTADO = "estado.json"
+CAPITAL = 10_000.0
+COSTE = 0.001          # 0,1 % por operación (comisión + deslizamiento estimados)
+MARGEN = 0.02          # margen del 2 % alrededor de la media de 200 días
+TOP_MOMENTUM = 5
+
+ACCIONES = [
+    "XOM", "MSFT", "WMT", "AAPL", "JNJ", "PG", "IBM", "JPM", "GE", "CVX",
+    "T", "BAC", "KO", "WFC", "PFE", "GOOGL", "ORCL", "CSCO", "INTC", "HPQ",
+    "MRK", "PEP", "VZ", "C", "ABT", "COP", "MCD", "QCOM", "DIS", "AMZN",
+]
+
+CARTERAS = {
+    "tendencia_x2": "Tendencia x2 (principal)",
+    "momentum": "Momentum acciones",
+    "tendencia": "Tendencia con margen",
+    "spy": "Referencia: SPY sin tocar",
+}
+
+
+# ---------------------------------------------------------------------------
+# DATOS
+# ---------------------------------------------------------------------------
+def descargar_precios():
+    import yfinance as yf
+    inicio = (dt.date.today() - dt.timedelta(days=700)).isoformat()
+    tickers = ACCIONES + ["SPY", "SSO"]
+    df = yf.download(tickers, start=inicio, auto_adjust=True, progress=False)
+    cierre = df["Close"].ffill()
+    if cierre.empty or "SPY" not in cierre:
+        raise SystemExit("No se pudieron descargar los precios.")
+    return cierre
+
+
+# ---------------------------------------------------------------------------
+# REGLAS
+# ---------------------------------------------------------------------------
+def tendencia_alcista(serie):
+    """True si el precio está 'dentro' según la media de 200 días con margen."""
+    sma = serie.rolling(200).mean()
+    dentro = False
+    for p, m in zip(serie.values, sma.values):
+        if np.isnan(m) or np.isnan(p):
+            continue
+        if not dentro and p > m * (1 + MARGEN):
+            dentro = True
+        elif dentro and p < m * (1 - MARGEN):
+            dentro = False
+    return dentro
+
+
+def elegidas_momentum(cierre):
+    acc = cierre[[t for t in ACCIONES if t in cierre]]
+    subida = acc.iloc[-1] / acc.iloc[-127] - 1                  # últimos ~6 meses
+    encima_media = acc.iloc[-1] > acc.rolling(200).mean().iloc[-1]
+    return list(subida[encima_media].dropna().nlargest(TOP_MOMENTUM).index)
+
+
+# ---------------------------------------------------------------------------
+# CARTERAS VIRTUALES
+# ---------------------------------------------------------------------------
+def valor(cartera, precios):
+    return cartera["efectivo"] + sum(n * precios[t] for t, n in cartera["posiciones"].items())
+
+
+def ajustar(clave, cartera, objetivo, precios, fecha, registro):
+    """Lleva la cartera a los pesos objetivo, p. ej. {'SPY': 1.0} o {} (todo en efectivo)."""
+    total = valor(cartera, precios)
+    pos = cartera["posiciones"]
+
+    # 1) Ventas
+    for t in list(pos):
+        actual = pos[t] * precios[t]
+        deseado = objetivo.get(t, 0) * total
+        if actual - deseado > 1:
+            vender = pos[t] if deseado == 0 else (actual - deseado) / precios[t]
+            cartera["efectivo"] += vender * precios[t] * (1 - COSTE)
+            pos[t] -= vender
+            if pos[t] < 1e-9:
+                del pos[t]
+            registro.append(operacion(fecha, clave, "VENTA", t, vender, precios[t]))
+
+    # 2) Compras
+    for t, peso in objetivo.items():
+        actual = pos.get(t, 0) * precios[t]
+        importe = min(peso * total - actual, cartera["efectivo"])
+        if importe > 1:
+            n = importe * (1 - COSTE) / precios[t]
+            cartera["efectivo"] -= importe
+            pos[t] = pos.get(t, 0) + n
+            registro.append(operacion(fecha, clave, "COMPRA", t, n, precios[t]))
+
+
+def rotar_momentum(cartera, elegidas, precios, fecha, registro):
+    """Vende solo las acciones que salen y reparte el dinero libre entre las que entran."""
+    pos = cartera["posiciones"]
+    total = valor(cartera, precios)
+    if not pos:
+        objetivo = {t: 1 / TOP_MOMENTUM for t in elegidas}
+    else:
+        quedan = [t for t in pos if t in elegidas]
+        nuevas = [t for t in elegidas if t not in pos]
+        objetivo = {t: pos[t] * precios[t] / total for t in quedan}
+        libre = total - sum(pos[t] * precios[t] for t in quedan)
+        for t in nuevas:
+            objetivo[t] = libre / len(nuevas) / total
+    ajustar("momentum", cartera, objetivo, precios, fecha, registro)
+
+
+def operacion(fecha, clave, tipo, ticker, n, precio):
+    return {"fecha": fecha, "cartera": clave, "tipo": tipo, "ticker": ticker,
+            "acciones": round(n, 4), "precio": round(float(precio), 2),
+            "importe": round(float(n * precio), 2)}
+
+
+# ---------------------------------------------------------------------------
+# ESTADO (se guarda en estado.json entre un día y el siguiente)
+# ---------------------------------------------------------------------------
+def cargar_estado():
+    if os.path.exists(ARCHIVO_ESTADO):
+        with open(ARCHIVO_ESTADO, encoding="utf-8") as f:
+            return json.load(f)
+    return {
+        "inicio": None, "ultima_fecha": None, "mes_momentum": None,
+        "carteras": {k: {"efectivo": CAPITAL, "posiciones": {}} for k in CARTERAS},
+        "historial": [], "operaciones": [],
+    }
+
+
+def guardar_estado(estado):
+    with open(ARCHIVO_ESTADO, "w", encoding="utf-8") as f:
+        json.dump(estado, f, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# AVISOS
+# ---------------------------------------------------------------------------
+def telegram(texto, imagen=None):
+    print(texto)
+    token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("(Telegram no configurado: el mensaje solo se muestra aquí)")
+        return
+    import requests
+    url = f"https://api.telegram.org/bot{token}"
+    r = requests.post(f"{url}/sendMessage", data={"chat_id": chat, "text": texto}, timeout=30)
+    if not r.ok:
+        print("Error enviando a Telegram:", r.text)
+    if imagen and os.path.exists(imagen):
+        with open(imagen, "rb") as f:
+            requests.post(f"{url}/sendPhoto", data={"chat_id": chat}, files={"photo": f}, timeout=60)
+
+
+def dibujar(estado):
+    if len(estado["historial"]) < 2:
+        return None
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    h = pd.DataFrame([{"fecha": x["fecha"], **x["valores"]} for x in estado["historial"]])
+    h["fecha"] = pd.to_datetime(h["fecha"])
+    h = h.set_index("fecha")
+    fig, ax = plt.subplots(figsize=(10, 5))
+    for k, nombre in CARTERAS.items():
+        ax.plot(h[k], "--" if k == "spy" else "-", label=nombre, lw=1.8)
+    ax.axhline(CAPITAL, color="grey", lw=0.8)
+    ax.set_title("Bot de práctica: carteras virtuales en vivo")
+    ax.set_ylabel("Valor ($)")
+    ax.legend(); ax.grid(alpha=.3)
+    fig.autofmt_xdate(); plt.tight_layout()
+    plt.savefig("grafica.png", dpi=120)
+    plt.close(fig)
+    return "grafica.png"
+
+
+def num(x, dec=0):
+    return f"{x:,.{dec}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+# ---------------------------------------------------------------------------
+# PROGRAMA PRINCIPAL
+# ---------------------------------------------------------------------------
+def main():
+    estado = cargar_estado()
+    cierre = descargar_precios()
+    fecha = cierre.index[-1].date().isoformat()
+
+    if estado["ultima_fecha"] == fecha:
+        print(f"Ya procesado {fecha} (festivo o ejecución repetida). No hago nada.")
+        return
+
+    precios = cierre.iloc[-1]
+    cart = estado["carteras"]
+    hoy = []
+
+    # --- Reglas del día -----------------------------------------------------
+    mercado_bien = tendencia_alcista(cierre["SPY"])
+
+    # Tendencia x2 y tendencia normal
+    for clave, ticker in [("tendencia_x2", "SSO"), ("tendencia", "SPY")]:
+        invertida = bool(cart[clave]["posiciones"])
+        if mercado_bien and not invertida:
+            ajustar(clave, cart[clave], {ticker: 1.0}, precios, fecha, hoy)
+        elif not mercado_bien and invertida:
+            ajustar(clave, cart[clave], {}, precios, fecha, hoy)
+
+    # Momentum: rota a primeros de mes, o al volver a entrar; sale si el mercado va mal
+    mes = fecha[:7]
+    m = cart["momentum"]
+    if not mercado_bien and m["posiciones"]:
+        ajustar("momentum", m, {}, precios, fecha, hoy)
+    elif mercado_bien and (estado["mes_momentum"] != mes or not m["posiciones"]):
+        rotar_momentum(m, elegidas_momentum(cierre), precios, fecha, hoy)
+        estado["mes_momentum"] = mes
+
+    # Referencia: compra el primer día y no vuelve a tocar
+    if estado["inicio"] is None:
+        ajustar("spy", cart["spy"], {"SPY": 1.0}, precios, fecha, hoy)
+        estado["inicio"] = fecha
+
+    # --- Guardar ------------------------------------------------------------
+    valores = {k: round(valor(cart[k], precios), 2) for k in CARTERAS}
+    estado["historial"].append({"fecha": fecha, "valores": valores})
+    estado["operaciones"].extend(hoy)
+    estado["ultima_fecha"] = fecha
+    guardar_estado(estado)
+    grafica = dibujar(estado)
+
+    # --- Mensaje ------------------------------------------------------------
+    lineas = [f"🤖 Bot de práctica — {fecha}",
+              f"Mercado: {'🟢 tendencia alcista' if mercado_bien else '🔴 tendencia bajista (fuera)'}", ""]
+    if hoy:
+        lineas.append("Operaciones de hoy:")
+        for o in hoy:
+            icono = "🟢" if o["tipo"] == "COMPRA" else "🔴"
+            lineas.append(f"{icono} {CARTERAS[o['cartera']]}: {o['tipo']} {num(o['acciones'], 2)} "
+                          f"{o['ticker']} a {num(o['precio'], 2)} $ ({num(o['importe'])} $)")
+    else:
+        lineas.append("Hoy no hay operaciones.")
+    lineas += ["", f"Carteras (empezaron con {num(CAPITAL)} $ el {estado['inicio']}):"]
+    for i, (k, v) in enumerate(sorted(valores.items(), key=lambda x: -x[1]), 1):
+        cambio = v / CAPITAL - 1
+        pct = f"{cambio:+.1%}".replace(".", ",")
+        lineas.append(f"{i}. {CARTERAS[k]}: {num(v)} $ ({pct})")
+    if m["posiciones"]:
+        lineas += ["", "Acciones en Momentum: " + ", ".join(sorted(m["posiciones"]))]
+
+    es_viernes = dt.date.fromisoformat(fecha).weekday() == 4
+    telegram("\n".join(lineas), grafica if (es_viernes or hoy) else None)
+
+
+if __name__ == "__main__":
+    main()
