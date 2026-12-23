@@ -338,12 +338,12 @@ def telegram(texto, imagen=None):
 
 # ---------------------------------------------------------------------------
 # BRÓKER DEMO (Alpaca, cuenta de práctica)
-# La cuenta copia dos estrategias, con la mitad del dinero cada una:
-# Tendencia x2 y Momentum. Las órdenes se mandan tras el cierre y Alpaca
+# La cuenta copia tres estrategias, con un tercio del dinero cada una:
+# Tendencia x2 (Agresivo), Momentum (Cazador) y Comprar caídas (Trader). Las órdenes se mandan tras el cierre y Alpaca
 # las ejecuta en la apertura del siguiente día de bolsa.
 # ---------------------------------------------------------------------------
 ALPACA_URL = "https://paper-api.alpaca.markets/v2"
-ESTRATEGIAS_BROKER = {"tendencia_x2": 0.5, "momentum": 0.5}
+ESTRATEGIAS_BROKER = {"tendencia_x2": 1 / 3, "momentum": 1 / 3, "trader": 1 / 3}
 
 
 def alpaca(metodo, ruta, **kw):
@@ -361,7 +361,9 @@ def dueno(t, cart):
     for clave in ESTRATEGIAS_BROKER:
         if t in cart[clave]["posiciones"]:
             return clave
-    return "tendencia_x2" if t == "SSO" else "momentum"
+    if t == "SSO":
+        return "tendencia_x2"
+    return "trader" if t in TRADER_INDICES else "momentum"
 
 
 def etiqueta(clave, t):
