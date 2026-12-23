@@ -1,0 +1,35 @@
+name: Backtests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar librerías
+        run: pip install yfinance pandas numpy matplotlib
+
+      - name: Backtest de trading diario
+        run: |
+          mkdir -p resultados
+          python bot_trading_diario_backtest.py | tee resultados/trading_diario.txt
+          mv trading_diario_*.png resultados/
+
+      - name: Guardar resultados
+        run: |
+          git config user.name "bot-practica"
+          git config user.email "bot-practica@users.noreply.github.com"
+          git add resultados
+          git diff --cached --quiet || git commit -m "Resultados del backtest de trading diario"
+          git pull --rebase
+          git push
