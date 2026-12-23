@@ -307,16 +307,44 @@ def alpaca(metodo, ruta, **kw):
     return r.json() if r.text else {}
 
 
+def dueno(t, cart):
+    """Qué bot es el dueño de un ticker en Alpaca."""
+    for clave in ESTRATEGIAS_BROKER:
+        if t in cart[clave]["posiciones"]:
+            return clave
+    return "tendencia_x2" if t == "SSO" else "momentum"
+
+
+def etiqueta(clave, t):
+    """Etiqueta que verás en cada orden de Alpaca, p. ej. agresivo-SSO-20261218-a1b2."""
+    import uuid
+    return f"{NOMBRE_APODO[clave].lower()}-{t}-{dt.date.today():%Y%m%d}-{uuid.uuid4().hex[:6]}"
+
+
+def reparto_broker(actuales, efectivo, cart):
+    """Cuánto vale ahora en Alpaca lo de cada bot."""
+    por_bot = {k: 0.0 for k in ESTRATEGIAS_BROKER}
+    for t, v in actuales.items():
+        por_bot[dueno(t, cart)] = por_bot.get(dueno(t, cart), 0.0) + v
+    lineas = [f"   {NOMBRE_APODO[k]}: {num(v)} $ invertidos" for k, v in por_bot.items()]
+    lineas.append(f"   Efectivo sin invertir: {num(efectivo if abs(efectivo) >= 0.5 else 0)} $")
+    return lineas
+
+
 def sincronizar_broker(cart, precios, forzar=False):
     """Ajusta la cuenta demo para que tenga las mismas posiciones (en proporción)
-    que las carteras virtuales elegidas. Devuelve líneas para el mensaje."""
+    que las carteras virtuales elegidas. Cada orden lleva el nombre del bot.
+    Devuelve líneas para el mensaje."""
     if not os.getenv("ALPACA_KEY") or not os.getenv("ALPACA_SECRET"):
         return []
     try:
         alpaca("DELETE", "/orders")                              # cancela órdenes viejas sin ejecutar
         cuenta = alpaca("GET", "/account")
-        total = float(cuenta["equity"])
-        actuales = {p["symbol"]: float(p["market_value"]) for p in alpaca("GET", "/positions")}
+        total, efectivo = float(cuenta["equity"]), float(cuenta.get("cash", 0))
+        posiciones = alpaca("GET", "/positions")
+        actuales = {p["symbol"]: float(p["market_value"]) for p in posiciones}
+        cantidades = {p["symbol"]: float(p["qty"]) for p in posiciones}
+        cabecera = ["", f"🏦 Bróker demo (Alpaca): {num(total)} $"] + reparto_broker(actuales, efectivo, cart)
 
         objetivo = {}
         for clave, parte in ESTRATEGIAS_BROKER.items():
@@ -328,30 +356,29 @@ def sincronizar_broker(cart, precios, forzar=False):
         enviadas = []
         mismas = set(actuales) == {t for t, v in objetivo.items() if v > 0}
         if mismas and not forzar:                                # nada ha cambiado: no tocar
-            return ["", f"🏦 Bróker demo (Alpaca): {num(total)} $", "Sin órdenes nuevas."]
+            return cabecera + ["Sin órdenes nuevas."]
         minimo = max(50.0, 0.02 * total / len(ESTRATEGIAS_BROKER) / TOP_MOMENTUM)
         tickers = set(actuales) | set(objetivo)
         for t in sorted(tickers, key=lambda t: objetivo.get(t, 0) - actuales.get(t, 0)):   # ventas primero
             dif = objetivo.get(t, 0) - actuales.get(t, 0)
             if abs(dif) < minimo:
                 continue
+            bot = NOMBRE_APODO[dueno(t, cart)]
+            orden = {"symbol": t, "type": "market", "time_in_force": "day",
+                     "client_order_id": etiqueta(dueno(t, cart), t)}
             if objetivo.get(t, 0) == 0:
-                alpaca("DELETE", f"/positions/{t}")
-                enviadas.append(f"🔴 VENDER todo {t}")
+                alpaca("POST", "/orders", json={**orden, "side": "sell", "qty": str(cantidades.get(t, 0))})
+                enviadas.append(f"🔴 {bot}: VENDER todo {t}")
             elif dif < 0:
                 qty = round(-dif / float(precios[t]), 4)
-                alpaca("POST", "/orders", json={"symbol": t, "qty": str(qty), "side": "sell",
-                                                "type": "market", "time_in_force": "day"})
-                enviadas.append(f"🔴 VENDER {num(qty, 2)} {t}")
+                alpaca("POST", "/orders", json={**orden, "side": "sell", "qty": str(qty)})
+                enviadas.append(f"🔴 {bot}: VENDER {num(qty, 2)} {t}")
             else:
-                alpaca("POST", "/orders", json={"symbol": t, "notional": f"{dif:.2f}", "side": "buy",
-                                                "type": "market", "time_in_force": "day"})
-                enviadas.append(f"🟢 COMPRAR {num(dif)} $ de {t}")
+                alpaca("POST", "/orders", json={**orden, "side": "buy", "notional": f"{dif:.2f}"})
+                enviadas.append(f"🟢 {bot}: COMPRAR {num(dif)} $ de {t}")
 
-        lineas = ["", f"🏦 Bróker demo (Alpaca): {num(total)} $"]
-        lineas += ["Órdenes enviadas (se ejecutan en la próxima apertura):"] + enviadas if enviadas \
-            else ["Sin órdenes nuevas."]
-        return lineas
+        return cabecera + (["Órdenes enviadas (se ejecutan en la próxima apertura):"] + enviadas
+                           if enviadas else ["Sin órdenes nuevas."])
     except Exception as e:
         print("Error con Alpaca:", e)
         return ["", f"⚠️ Error con el bróker demo: {str(e)[:150]}"]
