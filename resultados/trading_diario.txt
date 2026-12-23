@@ -1,0 +1,62 @@
+
+======================================================================================
+ TRADING DIARIO EN SPY — 2000 a 2026  (coste 0.05% por compra y por venta, sin impuestos)
+======================================================================================
+                                   Dinero final Rentab. anual Peor caída Sharpe Días invertido Operaciones
+Comprar y mantener (no hacer nada)       84.677         +8.5%       -55%   0.52           100%           1
+Comprar caídas (RSI-2)                   18.201         +2.3%       -15%   0.41            13%         195
+Ruptura corta (10 días)                   9.680         -0.1%       -49%   0.03            45%         331
+Efecto noche (cierre → apertura)             77        -17.0%       -99%  -1.60           100%        6784
+Efecto día (apertura → cierre)               21        -21.0%      -100%  -1.47           100%        6784
+
+¿CUÁNTO IMPORTAN LOS COSTES? Rentabilidad anual según el coste por operación (SPY):
+                                   coste 0.00% coste 0.05% coste 0.10% coste 0.20%
+Comprar caídas (RSI-2)                   +3.1%       +2.3%       +1.6%       +0.1%
+Ruptura corta (10 días)                  +1.1%       -0.1%       -1.4%       -3.8%
+Efecto noche (cierre → apertura)         +6.8%      -17.0%      -35.5%      -61.1%
+Efecto día (apertura → cierre)           +1.6%      -21.0%      -38.7%      -63.0%
+Comprar y mantener (no hacer nada)       +8.5%       +8.5%       +8.5%       +8.5%
+
+PRUEBA DE SENSIBILIDAD (SPY, coste 0.05%):
+                           Rentab. anual Peor caída Sharpe Operaciones
+Comprar caídas: RSI < 5            +1.4%       -16%   0.32         100
+Comprar caídas: RSI < 10           +2.3%       -15%   0.41         195
+Comprar caídas: RSI < 20           +3.0%       -15%   0.43         367
+Comprar caídas: RSI < 30           +3.2%       -16%   0.42         502
+Ruptura: máximo de 5 días          -3.6%       -66%  -0.40         570
+Ruptura: máximo de 10 días         -0.1%       -49%   0.03         331
+Ruptura: máximo de 20 días         +3.9%       -36%   0.49         182
+Ruptura: máximo de 50 días         +1.9%       -29%   0.26          87
+
+Gráfica guardada: trading_diario_SPY.png
+
+======================================================================================
+ TRADING DIARIO EN QQQ — 2000 a 2026  (coste 0.05% por compra y por venta, sin impuestos)
+======================================================================================
+                                   Dinero final Rentab. anual Peor caída Sharpe Días invertido Operaciones
+Comprar y mantener (no hacer nada)       98.290         +9.1%       -77%   0.47            99%           1
+Comprar caídas (RSI-2)                   21.383         +3.0%       -14%   0.42            15%         208
+Ruptura corta (10 días)                  13.237         +1.1%       -49%   0.15            44%         323
+Efecto noche (cierre → apertura)            196        -14.0%       -98%  -1.00           100%        6784
+Efecto día (apertura → cierre)               10        -23.4%      -100%  -1.13           100%        6784
+
+¿CUÁNTO IMPORTAN LOS COSTES? Rentabilidad anual según el coste por operación (QQQ):
+                                   coste 0.00% coste 0.05% coste 0.10% coste 0.20%
+Comprar caídas (RSI-2)                   +3.8%       +3.0%       +2.1%       +0.5%
+Ruptura corta (10 días)                  +2.3%       +1.1%       -0.1%       -2.5%
+Efecto noche (cierre → apertura)        +10.7%      -14.0%      -33.2%      -59.7%
+Efecto día (apertura → cierre)           -1.4%      -23.4%      -40.5%      -64.1%
+Comprar y mantener (no hacer nada)       +9.1%       +9.1%       +9.1%       +9.1%
+
+PRUEBA DE SENSIBILIDAD (QQQ, coste 0.05%):
+                           Rentab. anual Peor caída Sharpe Operaciones
+Comprar caídas: RSI < 5            +2.1%       -12%   0.37         107
+Comprar caídas: RSI < 10           +3.0%       -14%   0.42         208
+Comprar caídas: RSI < 20           +5.5%       -16%   0.61         369
+Comprar caídas: RSI < 30           +5.5%       -19%   0.53         492
+Ruptura: máximo de 5 días          -1.2%       -54%  -0.06         547
+Ruptura: máximo de 10 días         +1.1%       -49%   0.15         323
+Ruptura: máximo de 20 días         +3.0%       -49%   0.31         183
+Ruptura: máximo de 50 días         +4.5%       -24%   0.42          86
+
+Gráfica guardada: trading_diario_QQQ.png
