@@ -42,10 +42,17 @@ CARTERAS = {
     "momentum": "Cazador (Momentum acciones)",
     "tendencia": "Prudente (Tendencia con margen)",
     "spy": "Perezoso (SPY sin tocar)",
+    "trader": "Trader (Comprar caídas)",
 }
 
+# Trader: compra tras caídas fuertes (RSI de 2 días < 20) si el índice está en tendencia
+# alcista, y vende en cuanto rebota por encima de su media de 5 días. Mitad en cada índice.
+TRADER_INDICES = ["SPY", "QQQ"]
+TRADER_RSI = 20
+
 # Apodos para darles órdenes por Telegram, p. ej. "/pausar agresivo"
-APODOS = {"agresivo": "tendencia_x2", "cazador": "momentum", "prudente": "tendencia", "perezoso": "spy"}
+APODOS = {"agresivo": "tendencia_x2", "cazador": "momentum", "prudente": "tendencia", "perezoso": "spy",
+          "trader": "trader"}
 NOMBRE_APODO = {v: k.capitalize() for k, v in APODOS.items()}
 
 AYUDA = """Órdenes que entiendo (las aplico en mi próxima ejecución):
@@ -54,7 +61,7 @@ AYUDA = """Órdenes que entiendo (las aplico en mi próxima ejecución):
 /vender <bot> → lo vende todo y se queda pausado
 /estado → te mando el resumen
 /ayuda → esta lista
-<bot> puede ser: agresivo, cazador, prudente, perezoso o todos"""
+<bot> puede ser: agresivo, cazador, prudente, perezoso, trader o todos"""
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +70,7 @@ AYUDA = """Órdenes que entiendo (las aplico en mi próxima ejecución):
 def descargar_precios():
     import yfinance as yf
     inicio = (dt.date.today() - dt.timedelta(days=700)).isoformat()
-    tickers = ACCIONES + ["SPY", "SSO"]
+    tickers = ACCIONES + ["SPY", "SSO", "QQQ"]
     df = yf.download(tickers, start=inicio, auto_adjust=True, progress=False)
     cierre = df["Close"].ffill()
     if cierre.empty or "SPY" not in cierre:
@@ -93,6 +100,42 @@ def tendencia_alcista(serie):
     return dentro
 
 
+def rsi2(serie):
+    d = serie.diff()
+    sube = d.clip(lower=0).ewm(alpha=0.5, adjust=False).mean()
+    baja = (-d.clip(upper=0)).ewm(alpha=0.5, adjust=False).mean()
+    return 100 - 100 / (1 + sube / baja.replace(0, np.nan))
+
+
+def situacion_trader(cierre):
+    """Para cada índice del Trader: RSI-2, si está sobre su media de 200 y su media de 5."""
+    info = {}
+    for t in TRADER_INDICES:
+        c = cierre[t].dropna()
+        info[t] = {"precio": round(float(c.iloc[-1]), 2),
+                   "rsi2": round(float(rsi2(c).iloc[-1]), 1),
+                   "media200": round(float(c.rolling(200).mean().iloc[-1]), 2),
+                   "media5": round(float(c.rolling(5).mean().iloc[-1]), 2)}
+    return info
+
+
+def decidir_trader(cartera, cierre, precios, fecha, registro):
+    total = valor(cartera, precios)
+    sit = situacion_trader(cierre)
+    objetivo = {t: n * precios[t] / total for t, n in cartera["posiciones"].items()}
+    cambia = False
+    for t, x in sit.items():
+        dentro = t in cartera["posiciones"]
+        if not dentro and x["rsi2"] < TRADER_RSI and x["precio"] > x["media200"]:
+            objetivo[t] = 1 / len(TRADER_INDICES)
+            cambia = True
+        elif dentro and x["precio"] > x["media5"]:
+            objetivo.pop(t, None)
+            cambia = True
+    if cambia:
+        ajustar("trader", cartera, objetivo, precios, fecha, registro)
+
+
 def elegidas_momentum(cierre):
     acc = cierre[[t for t in ACCIONES if t in cierre]]
     subida = acc.iloc[-1] / acc.iloc[-127] - 1                  # últimos ~6 meses
@@ -115,8 +158,9 @@ def foto_mercado(cierre, cart):
         "dentro": tendencia_alcista(spy),
         "entrada": round(float(sma.iloc[-1] * (1 + MARGEN)), 2),
         "salida": round(float(sma.iloc[-1] * (1 - MARGEN)), 2),
-        "precios": {t: round(float(cierre[t].iloc[-1]), 2) for t in tenidas | {"SPY", "SSO"} if t in cierre},
+        "precios": {t: round(float(cierre[t].iloc[-1]), 2) for t in tenidas | {"SPY", "SSO", "QQQ"} if t in cierre},
         "ranking_momentum": [[t, round(float(v), 4)] for t, v in subida.head(10).items()],
+        "trader": situacion_trader(cierre),
     }
 
 
@@ -183,7 +227,12 @@ def operacion(fecha, clave, tipo, ticker, n, precio):
 def cargar_estado():
     if os.path.exists(ARCHIVO_ESTADO):
         with open(ARCHIVO_ESTADO, encoding="utf-8") as f:
-            return json.load(f)
+            estado = json.load(f)
+        for k in CARTERAS:                       # bots nuevos empiezan con su capital
+            if k not in estado["carteras"]:
+                estado["carteras"][k] = {"efectivo": CAPITAL, "posiciones": {}}
+                estado.setdefault("altas", {})[k] = None
+        return estado
     return {
         "inicio": None, "ultima_fecha": None, "mes_momentum": None,
         "carteras": {k: {"efectivo": CAPITAL, "posiciones": {}} for k in CARTERAS},
@@ -252,7 +301,7 @@ def aplicar_ordenes(estado, ordenes, precios, fecha, registro):
         elif quien in APODOS:
             claves = [APODOS[quien]]
         else:
-            respuestas.append("❓ ¿A qué bot? Usa agresivo, cazador, prudente, perezoso o todos.")
+            respuestas.append("❓ ¿A qué bot? Usa agresivo, cazador, prudente, perezoso, trader o todos.")
             continue
         for k in claves:
             nombre = NOMBRE_APODO[k]
@@ -518,6 +567,12 @@ def main():
     elif mercado_bien and (estado["mes_momentum"] != mes or not m["posiciones"]):
         rotar_momentum(m, elegidas_momentum(cierre), precios, fecha, hoy)
         estado["mes_momentum"] = mes
+
+    # Trader: compra caídas y vende rebotes
+    if "trader" not in pausados:
+        decidir_trader(cart["trader"], cierre, precios, fecha, hoy)
+        if estado.get("altas", {}).get("trader", "x") is None:
+            estado["altas"]["trader"] = fecha
 
     # Referencia: compra el primer día y no vuelve a tocar
     if estado["inicio"] is None:
